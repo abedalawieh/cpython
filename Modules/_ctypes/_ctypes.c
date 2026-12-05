@@ -6298,7 +6298,8 @@ cast_lock_held(void *ptr, PyObject *src, PyObject *ctype)
       The casted objects '_objects' member:
 
       It must certainly contain the source objects one.
-      It must contain the source object itself.
+      It must contain the object that owns the memory: the source object
+      itself, or its container if the source is a field or an element.
      */
     if (CDataObject_Check(st, src)) {
         CDataObject *obj = (CDataObject *)src;
@@ -6310,21 +6311,23 @@ cast_lock_held(void *ptr, PyObject *src, PyObject *ctype)
         if (container == NULL)
             goto failed;
 
-        /* But we need a dictionary! */
-        if (obj->b_objects == Py_None) {
+        /* But we need a dictionary!  src->b_objects is NULL for a field
+           or an element, so share the container's dictionary. */
+        if (container->b_objects == Py_None) {
             Py_DECREF(Py_None);
-            obj->b_objects = PyDict_New();
-            if (obj->b_objects == NULL)
+            container->b_objects = PyDict_New();
+            if (container->b_objects == NULL)
                 goto failed;
         }
-        result->b_objects = Py_XNewRef(obj->b_objects);
+        result->b_objects = Py_XNewRef(container->b_objects);
         if (result->b_objects && PyDict_CheckExact(result->b_objects)) {
             PyObject *index;
             int rc;
-            index = PyLong_FromVoidPtr((void *)src);
+            index = PyLong_FromVoidPtr((void *)container);
             if (index == NULL)
                 goto failed;
-            rc = PyDict_SetItem(result->b_objects, index, src);
+            rc = PyDict_SetItem(result->b_objects, index,
+                                (PyObject *)container);
             Py_DECREF(index);
             if (rc == -1)
                 goto failed;

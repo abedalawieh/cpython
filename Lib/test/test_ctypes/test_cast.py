@@ -1,5 +1,7 @@
 import sys
 import unittest
+import weakref
+from test import support
 from ctypes import (Structure, Union, POINTER, cast, sizeof, addressof,
                     c_void_p, c_char_p, c_wchar_p,
                     c_byte, c_short, c_int)
@@ -48,6 +50,46 @@ class Test(unittest.TestCase):
         p[1] = b"foo bar"
         self.assertEqual(p._objects, {'1': b'foo bar', '0': b"spam spam", id(array): array})
         self.assertIs(array._objects, p._objects)
+
+    def test_subobject_objects(self):
+        # gh-163187: casting a field or an element of another ctypes object
+        # must keep the object that owns the memory alive.
+        class Inner(Structure):
+            _fields_ = [("arr", c_int * 4), ("grid", (c_int * 2) * 2)]
+
+        class Outer(Structure):
+            _fields_ = [("inner", Inner)]
+
+        cases = {
+            "field": lambda o: o.inner.arr,
+            "element": lambda o: o.inner.grid[1],
+            "array item": lambda o: (Outer * 2)()[1].inner.arr,
+        }
+        for name, get in cases.items():
+            with self.subTest(name):
+                outer = Outer()
+                sub = get(outer)
+                root = sub
+                while root._b_base_ is not None:
+                    root = root._b_base_
+                p = cast(sub, POINTER(c_int))
+                self.assertIs(p._objects, root._objects)
+                wr = weakref.ref(root)
+                del outer, sub, root
+                support.gc_collect()
+                self.assertIsNotNone(wr())
+                del p
+                support.gc_collect()
+                self.assertIsNone(wr())
+
+    def test_subobject_objects_no_growth(self):
+        class Outer(Structure):
+            _fields_ = [("arr", c_int * 4)]
+
+        outer = Outer()
+        for _ in range(3):
+            cast(outer.arr, POINTER(c_int))
+        self.assertEqual(outer._objects, {id(outer): outer})
 
     def test_other(self):
         p = cast((c_int * 4)(1, 2, 3, 4), POINTER(c_int))
