@@ -987,43 +987,41 @@ done:
 
 #define BUF_SIZE 2048
 
+/* Call meth(buf_size) and get a buffer view of the result, which must be a
+   bytes or bytearray object of at most buf_size bytes.  The caller must
+   release the view.  Return 0 on success, or -1 with an exception set.
+ */
 static int
-readinst(char *buf, int buf_size, PyObject *meth)
+readinst(int buf_size, PyObject *meth, Py_buffer *view)
 {
-    PyObject *str;
-    Py_ssize_t len;
-    const char *ptr;
+    PyObject *str = PyObject_CallFunction(meth, "i", buf_size);
+    if (str == NULL) {
+        return -1;
+    }
 
-    str = PyObject_CallFunction(meth, "i", buf_size);
-    if (str == NULL)
-        goto error;
-
-    if (PyBytes_Check(str))
-        ptr = PyBytes_AS_STRING(str);
-    else if (PyByteArray_Check(str))
-        ptr = PyByteArray_AS_STRING(str);
-    else {
+    if (!PyBytes_Check(str) && !PyByteArray_Check(str)) {
         PyErr_Format(PyExc_TypeError,
                      "read() did not return a bytes object (type=%.400s)",
                      Py_TYPE(str)->tp_name);
-        goto error;
+        Py_DECREF(str);
+        return -1;
     }
-    len = Py_SIZE(str);
-    if (len > buf_size) {
+    /* The view keeps the object alive and prevents a bytearray from being
+       resized until it is released. */
+    int rc = PyObject_GetBuffer(str, view, PyBUF_SIMPLE);
+    Py_DECREF(str);
+    if (rc < 0) {
+        return -1;
+    }
+    if (view->len > buf_size) {
         PyErr_Format(PyExc_ValueError,
                      "read() returned too much data: "
                      "%i bytes requested, %zd returned",
-                     buf_size, len);
-        goto error;
+                     buf_size, view->len);
+        PyBuffer_Release(view);
+        return -1;
     }
-    memcpy(buf, ptr, len);
-    Py_DECREF(str);
-    /* len <= buf_size <= INT_MAX */
-    return (int)len;
-
-error:
-    Py_XDECREF(str);
-    return -1;
+    return 0;
 }
 
 /*[clinic input]
@@ -1060,19 +1058,26 @@ pyexpat_xmlparser_ParseFile_impl(xmlparseobject *self, PyTypeObject *cls,
         return NULL;
     }
     for (;;) {
-        int bytes_read;
-        void *buf = XML_GetBuffer(self->itself, BUF_SIZE);
-        if (buf == NULL) {
-            Py_XDECREF(readmethod);
-            return get_parse_result(state, self, 0);
-        }
-
-        bytes_read = readinst(buf, BUF_SIZE, readmethod);
-        if (bytes_read < 0) {
+        /* Call read() before getting Expat's buffer: read() can re-enter
+           the parser (e.g. call Parse()), which may free that buffer.
+           Release the data only after XML_ParseBuffer(): releasing it can
+           also run arbitrary code (e.g. a __del__ method). */
+        Py_buffer view;
+        if (readinst(BUF_SIZE, readmethod, &view) < 0) {
             Py_DECREF(readmethod);
             return NULL;
         }
+        void *buf = XML_GetBuffer(self->itself, BUF_SIZE);
+        if (buf == NULL) {
+            PyBuffer_Release(&view);
+            Py_XDECREF(readmethod);
+            return get_parse_result(state, self, 0);
+        }
+        /* view.len <= BUF_SIZE <= INT_MAX */
+        int bytes_read = (int)view.len;
+        memcpy(buf, view.buf, bytes_read);
         rv = XML_ParseBuffer(self->itself, bytes_read, bytes_read == 0);
+        PyBuffer_Release(&view);
         if (PyErr_Occurred()) {
             Py_XDECREF(readmethod);
             return NULL;

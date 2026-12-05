@@ -309,6 +309,27 @@ class ParseTest(unittest.TestCase):
             parser.ParseFile(payload_buffer)
         CharacterDataHandler.assert_called_once_with("x")
 
+    def test_parse_file_read_reenters_parse(self):
+        # gh-163186: read() calling Parse() on the same parser could make
+        # Expat free the buffer that ParseFile() then copied the data into.
+        parser = expat.ParserCreate()
+        attrs = []
+        parser.StartElementHandler = lambda name, attr: attrs.append(attr)
+
+        class ReentrantFile:
+            called = False
+            def read(self, size):
+                if not self.called:
+                    self.called = True
+                    # An unclosed start tag larger than Expat's buffer makes
+                    # Expat replace that buffer.
+                    parser.Parse(b"<root attr='" + b"A" * 10_000, False)
+                    return b"B" * 1024 + b"'/>"
+                return b""
+
+        parser.ParseFile(ReentrantFile())
+        self.assertEqual(attrs, [{"attr": "A" * 10_000 + "B" * 1024}])
+
     @support.subTests("encoding", ("utf-8", "utf-16"))
     def test_parse_reentrancy_allowed_for_external_parser(self, encoding):
         parser = expat.ParserCreate(encoding=encoding)
